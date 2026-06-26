@@ -68,6 +68,14 @@ def token_similarity(left: str, right: str) -> float:
     return difflib.SequenceMatcher(None, left, right).ratio()
 
 
+@lru_cache(maxsize=None)
+def full_name_ratio(query_normalized: str, beneficiary_name: str) -> float:
+    # Igual ao token_similarity, este SequenceMatcher sobre o nome completo
+    # repete os mesmos pares (nome da planilha x beneficiario) ao longo das
+    # milhares de linhas, entao memoizamos o resultado.
+    return difflib.SequenceMatcher(None, query_normalized, beneficiary_name).ratio()
+
+
 def contiguous_prefix_bonus(query_tokens: tuple[str, ...], candidate_tokens: tuple[str, ...]) -> int:
     bonus = 0
     for query_token, candidate_token in zip(query_tokens, candidate_tokens):
@@ -94,7 +102,7 @@ def score_candidate(query_tokens: tuple[str, ...], query_name: str, candidate: C
     average_similarity = sum(similarities) / len(similarities)
     exact_matches = sum(1 for similarity in similarities if similarity >= 0.999)
     strong_matches = sum(1 for similarity in similarities if similarity >= 0.84)
-    full_ratio = difflib.SequenceMatcher(None, query_normalized, candidate.beneficiary_name).ratio()
+    full_ratio = full_name_ratio(query_normalized, candidate.beneficiary_name)
 
     ordered_bonus = 0
     if candidate.beneficiary_name == query_normalized:
