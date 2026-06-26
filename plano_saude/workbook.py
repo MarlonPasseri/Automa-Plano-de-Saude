@@ -17,6 +17,7 @@ def looks_like_rateio_sheet(worksheet) -> bool:
         column: normalize_name(str(worksheet.cell(row=1, column=column).value or ""))
         for column in range(1, 11)
     }
+    # Colunas estruturais que toda aba de rateio precisa ter no cabecalho.
     required = {
         1: "ID",
         2: "ID COLABORADOR",
@@ -25,12 +26,27 @@ def looks_like_rateio_sheet(worksheet) -> bool:
         6: "GP",
         7: "HORAS TRABALHADAS",
         8: "PROPORCAO DE HORA",
-        9: "VALOR PLANO",
-        10: "VALOR FINAL",
     }
     if any(headers[column] != expected for column, expected in required.items()):
         return False
-    return headers[3] in {"", "NOME COLABORADOR"}
+    if headers[3] not in {"", "NOME COLABORADOR"}:
+        return False
+    # VALOR PLANO (9) e VALOR FINAL (10) sao opcionais: se a aba ainda nao tiver
+    # essas colunas, elas serao criadas durante o preenchimento. So rejeitamos
+    # quando ja existe um cabecalho diferente nessas posicoes.
+    if headers[9] not in {"", "VALOR PLANO"}:
+        return False
+    if headers[10] not in {"", "VALOR FINAL"}:
+        return False
+    return True
+
+
+def ensure_value_headers(worksheet) -> None:
+    """Garante os cabecalhos VALOR PLANO/VALOR FINAL nas colunas 9 e 10."""
+    if normalize_name(str(worksheet.cell(row=1, column=9).value or "")) != "VALOR PLANO":
+        worksheet.cell(row=1, column=9, value="VALOR PLANO")
+    if normalize_name(str(worksheet.cell(row=1, column=10).value or "")) != "VALOR FINAL":
+        worksheet.cell(row=1, column=10, value="VALOR FINAL")
 
 
 def write_values_sheet(workbook, records: list[PlanRecord]) -> None:
@@ -151,6 +167,19 @@ def write_conference_sheet(workbook, rows: list[list[object]]) -> None:
     ws.freeze_panes = "A2"
 
 
+def _resolved_cell_value(worksheet, data_worksheet, row_number: int, column: int):
+    """Valor da celula, preferindo o resultado calculado quando for formula.
+
+    Na pasta carregada normalmente uma celula com formula devolve o texto da
+    formula (ex.: "=XLOOKUP(...)"). Nesse caso usamos o valor cacheado pelo
+    Excel (data_only). Para celulas comuns, mantemos o valor original.
+    """
+    value = worksheet.cell(row=row_number, column=column).value
+    if isinstance(value, str) and value.startswith("="):
+        return data_worksheet.cell(row=row_number, column=column).value
+    return value
+
+
 def update_template_workbook(
     template_path: Path,
     output_path: Path,
@@ -163,6 +192,11 @@ def update_template_workbook(
         fullCalcOnLoad=True,
         forceFullCalc=True,
     )
+    # Copia auxiliar so com os valores calculados das formulas. O nome do
+    # colaborador costuma vir de um XLOOKUP/PROCV, entao na pasta normal a
+    # celula devolve o texto da formula em vez do nome. Aqui lemos o resultado
+    # ja calculado pelo Excel sem perder as formulas da pasta que sera salva.
+    data_workbook = load_workbook(template_path, data_only=True)
     available_months = lookup.available_months
     updated_rows = 0
     target_rows = 0
@@ -172,9 +206,16 @@ def update_template_workbook(
         if not looks_like_rateio_sheet(worksheet):
             continue
 
+        ensure_value_headers(worksheet)
+        data_worksheet = data_workbook[worksheet.title]
+
         for row_number in range(2, worksheet.max_row + 1):
-            workbook_name = worksheet.cell(row=row_number, column=3).value
-            competence_value = worksheet.cell(row=row_number, column=4).value
+            workbook_name = _resolved_cell_value(
+                worksheet, data_worksheet, row_number, 3
+            )
+            competence_value = _resolved_cell_value(
+                worksheet, data_worksheet, row_number, 4
+            )
             if not workbook_name or not competence_value:
                 continue
 

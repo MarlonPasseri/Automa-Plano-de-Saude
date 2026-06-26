@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -338,9 +340,35 @@ def parse_sulamerica(pdf_path: Path, pages: Iterable[str]) -> ParseOutcome:
     return ParseOutcome(records=records, warnings=warnings)
 
 
+def process_single_pdf(pdf_path: Path) -> tuple[list[PlanRecord], list[str]]:
+    """Le e interpreta um unico PDF, retornando (registros, avisos).
+
+    Funcao de nivel de modulo (precisa ser "pickneavel") para poder rodar em
+    um processo separado no pool de paralelismo.
+    """
+    try:
+        pages = read_pages(pdf_path)
+        provider = detect_provider("\n".join(pages[:3]))
+        if provider == "BRADESCO":
+            outcome = parse_bradesco(pdf_path, pages)
+        elif provider == "SULAMERICA":
+            outcome = parse_sulamerica(pdf_path, pages)
+        else:
+            return [], [f"PDF ignorado (layout nao reconhecido): {pdf_path}"]
+
+        file_warnings = list(outcome.warnings)
+        if not outcome.records:
+            file_warnings.append(f"PDF lido, mas sem registros extraidos: {pdf_path}")
+            return [], file_warnings
+        return outcome.records, file_warnings
+    except Exception as exc:  # noqa: BLE001
+        return [], [f"Falha ao processar {pdf_path}: {exc}"]
+
+
 def extract_plan_records(
     pdf_root: Path,
     logger: Callable[[str], None] | None = None,
+    max_workers: int | None = None,
 ) -> tuple[list[PlanRecord], list[str], int]:
     all_records: list[PlanRecord] = []
     warnings: list[str] = []
@@ -348,27 +376,36 @@ def extract_plan_records(
     if not pdf_files:
         raise FileNotFoundError(f"Nenhum PDF encontrado em {pdf_root}")
 
-    emit_log(logger, f"{len(pdf_files)} PDF(s) encontrado(s) em {pdf_root}")
+    total = len(pdf_files)
+    emit_log(logger, f"{total} PDF(s) encontrado(s) em {pdf_root}")
 
-    for index, pdf_path in enumerate(pdf_files, start=1):
-        emit_log(logger, f"[{index}/{len(pdf_files)}] Lendo {pdf_path.name}")
-        try:
-            pages = read_pages(pdf_path)
-            provider = detect_provider("\n".join(pages[:3]))
-            if provider == "BRADESCO":
-                outcome = parse_bradesco(pdf_path, pages)
-            elif provider == "SULAMERICA":
-                outcome = parse_sulamerica(pdf_path, pages)
-            else:
-                warnings.append(f"PDF ignorado (layout nao reconhecido): {pdf_path}")
-                continue
+    if max_workers is None:
+        max_workers = min(os.cpu_count() or 1, total)
 
-            warnings.extend(outcome.warnings)
-            if not outcome.records:
-                warnings.append(f"PDF lido, mas sem registros extraidos: {pdf_path}")
-                continue
-            all_records.extend(outcome.records)
-        except Exception as exc:  # noqa: BLE001
-            warnings.append(f"Falha ao processar {pdf_path}: {exc}")
+    # Com poucos PDFs o custo de criar processos nao compensa: roda sequencial.
+    if max_workers <= 1 or total <= 2:
+        for index, pdf_path in enumerate(pdf_files, start=1):
+            emit_log(logger, f"[{index}/{total}] Lendo {pdf_path.name}")
+            records, file_warnings = process_single_pdf(pdf_path)
+            all_records.extend(records)
+            warnings.extend(file_warnings)
+        return all_records, warnings, total
 
-    return all_records, warnings, len(pdf_files)
+    # Leitura paralela: cada PDF e independente, entao distribuimos entre os
+    # nucleos do processador. Resultados sao agregados conforme cada um termina.
+    emit_log(logger, f"Lendo em paralelo com {max_workers} processo(s)...")
+    done = 0
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        future_to_path = {
+            executor.submit(process_single_pdf, pdf_path): pdf_path
+            for pdf_path in pdf_files
+        }
+        for future in as_completed(future_to_path):
+            done += 1
+            pdf_path = future_to_path[future]
+            emit_log(logger, f"[{done}/{total}] Lido {pdf_path.name}")
+            records, file_warnings = future.result()
+            all_records.extend(records)
+            warnings.extend(file_warnings)
+
+    return all_records, warnings, total

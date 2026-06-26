@@ -4,6 +4,7 @@ import csv
 import difflib
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
@@ -55,7 +56,11 @@ def load_aliases(path: Path | None) -> dict[str, str]:
     return aliases
 
 
+@lru_cache(maxsize=None)
 def token_similarity(left: str, right: str) -> float:
+    # Funcao pura: o mesmo par de tokens reaparece milhares de vezes durante o
+    # casamento de nomes, entao memoizamos para evitar recalcular o
+    # SequenceMatcher (parte mais cara de todo o processamento).
     if left == right:
         return 1.0
     if len(left) >= 4 and (left in right or right in left):
